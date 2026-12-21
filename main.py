@@ -21,7 +21,7 @@ app.add_middleware(
 DB_PATH = "krypt.db"
 
 def get_db():
-    # Usamos check_same_thread=False porque FastAPI es async y sqlite por defecto no lo es
+    # check_same_thread=False es vital para que FastAPI no crashee con SQLite
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row 
     try:
@@ -91,7 +91,7 @@ async def get_admin_user(sid: str = Header(None), db: sqlite3.Connection = Depen
 
 @app.get("/")
 def read_root():
-    return {"status": "KRYPT Backend Online", "version": "2.1.1"}
+    return {"status": "KRYPT Backend Online", "version": "2.1.2"}
 
 @app.post("/auth/register")
 async def register(user: UserReg, db: sqlite3.Connection = Depends(get_db)):
@@ -152,10 +152,6 @@ async def get_payload(sid: str, db: sqlite3.Connection = Depends(get_db)):
 
 @app.post("/admin/setup_first_admin")
 async def setup_first_admin(admin_data: AdminSetup, db: sqlite3.Connection = Depends(get_db)):
-    """
-    Ruta corregida a POST con modelo de datos para evitar errores de parsing
-    y mejorar estabilidad en Railway.
-    """
     try:
         hashed = hash_password(admin_data.password)
         sid = secrets.token_urlsafe(16).upper()
@@ -183,3 +179,19 @@ async def list_users(admin=Depends(get_admin_user), db: sqlite3.Connection = Dep
     cursor.execute("SELECT id, username, role, sid FROM users")
     users = cursor.fetchall()
     return [dict(user) for user in users]
+
+# --- RUTA DE EMERGENCIA (BORRAR DESPUÉS DE USAR) ---
+@app.get("/debug/create_admin_now")
+async def debug_admin(db: sqlite3.Connection = Depends(get_db)):
+    try:
+        username = "Notme8"
+        password = "Farola232000"
+        hashed = hash_password(password)
+        sid = secrets.token_urlsafe(16).upper()
+        cursor = db.cursor()
+        cursor.execute("INSERT INTO users (username, password, sid, role) VALUES (?, ?, ?, 'admin')", 
+                       (username, hashed, sid))
+        db.commit()
+        return {"message": "Admin creado por debug", "sid": sid}
+    except Exception as e:
+        return {"error": str(e)}
