@@ -2,9 +2,8 @@ from fastapi import FastAPI, HTTPException, Depends, Header
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import sqlite3
-import uuid
-import hashlib
 import secrets
+import hashlib
 from typing import Optional, List
 
 app = FastAPI()
@@ -23,7 +22,7 @@ DB_PATH = "krypt.db"
 
 def get_db():
     conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row # Permite acceder a columnas por nombre
+    conn.row_factory = sqlite3.Row 
     try:
         yield conn
     finally:
@@ -32,7 +31,6 @@ def get_db():
 def init_db():
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
-        # Tabla usuarios: añadido campo 'role'
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -42,14 +40,12 @@ def init_db():
                 role TEXT DEFAULT 'user'
             )
         """)
-        # Tabla de Keys
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS keys (
                 key_value TEXT PRIMARY KEY,
                 is_used INTEGER DEFAULT 0
             )
         """)
-        # Keys iniciales de prueba
         test_keys = ["KRYPT-FREE-2026", "KRYPT-VIP-999", "BROS-ACCESS-01"]
         for k in test_keys:
             cursor.execute("INSERT OR IGNORE INTO keys (key_value) VALUES (?)", (k,))
@@ -57,7 +53,7 @@ def init_db():
 
 init_db()
 
-# --- MODELOS Pydantic ---
+# --- MODELOS ---
 class UserReg(BaseModel):
     username: str
     password: str
@@ -71,7 +67,6 @@ class UserLogin(BaseModel):
 def hash_password(password: str):
     return hashlib.sha256(password.encode()).hexdigest()
 
-# Dependencia para verificar si el usuario es ADMIN vía SID
 async def get_admin_user(sid: str = Header(None), db: sqlite3.Connection = Depends(get_db)):
     if not sid:
         raise HTTPException(status_code=401, detail="Falta el SID en el header")
@@ -88,13 +83,11 @@ async def get_admin_user(sid: str = Header(None), db: sqlite3.Connection = Depen
 
 @app.get("/")
 def read_root():
-    return {"status": "KRYPT Backend Online", "version": "2.0"}
+    return {"status": "KRYPT Backend Online", "version": "2.1"}
 
 @app.post("/auth/register")
 async def register(user: UserReg, db: sqlite3.Connection = Depends(get_db)):
     cursor = db.cursor()
-    
-    # 1. Validar Key
     cursor.execute("SELECT is_used FROM keys WHERE key_value = ?", (user.key,))
     result = cursor.fetchone()
     
@@ -103,14 +96,11 @@ async def register(user: UserReg, db: sqlite3.Connection = Depends(get_db)):
     if result['is_used'] == 1:
         raise HTTPException(status_code=400, detail="Esta key ya ha sido utilizada")
     
-    # 2. Crear Usuario
     try:
         sid = secrets.token_urlsafe(16).upper()
         hashed = hash_password(user.password)
         cursor.execute("INSERT INTO users (username, password, sid, role) VALUES (?, ?, ?, 'user')", 
                        (user.username, hashed, sid))
-        
-        # 3. Marcar Key como usada
         cursor.execute("UPDATE keys SET is_used = 1 WHERE key_value = ?", (user.key,))
         db.commit()
     except sqlite3.IntegrityError:
@@ -144,19 +134,19 @@ async def get_payload(sid: str, db: sqlite3.Connection = Depends(get_db)):
     if user is None:
         raise HTTPException(status_code=403, detail="SID inválido o expirado")
         
-    # Aquí pondrás la URL real de tu binario cifrado
     return {
         "payload_url": "https://tu-almacenamiento.com/payload.bin", 
         "status": "authenticated",
         "user": user['username']
     }
 
-# --- RUTAS DE ADMINISTRADOR (Protegidas por SID en Header) ---
+# --- RUTAS DE ADMINISTRADOR ---
 
-@app.post("/admin/setup_first_admin")
+@app.get("/admin/setup_first_admin")
 async def setup_first_admin(username: str, password: str, db: sqlite3.Connection = Depends(get_db)):
     """
-    RUTA DE EMERGENCIA: Úsala UNA VEZ para crear tu cuenta admin y luego bórrala.
+    Ruta corregida a GET para crear admin desde el navegador.
+    Bórrala después de usarla.
     """
     hashed = hash_password(password)
     sid = secrets.token_urlsafe(16).upper()
@@ -165,7 +155,7 @@ async def setup_first_admin(username: str, password: str, db: sqlite3.Connection
         cursor.execute("INSERT INTO users (username, password, sid, role) VALUES (?, ?, ?, 'admin')", 
                        (username, hashed, sid))
         db.commit()
-        return {"message": "Admin creado", "sid": sid}
+        return {"message": "Admin creado exitosamente", "sid": sid}
     except sqlite3.IntegrityError:
         raise HTTPException(status_code=400, detail="El usuario ya existe")
 
