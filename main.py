@@ -21,7 +21,8 @@ app.add_middleware(
 DB_PATH = "krypt.db"
 
 def get_db():
-    conn = sqlite3.connect(DB_PATH)
+    # Usamos check_same_thread=False porque FastAPI es async y sqlite por defecto no lo es
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row 
     try:
         yield conn
@@ -29,27 +30,30 @@ def get_db():
         conn.close()
 
 def init_db():
-    with sqlite3.connect(DB_PATH) as conn:
-        cursor = conn.cursor()
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT UNIQUE,
-                password TEXT,
-                sid TEXT UNIQUE,
-                role TEXT DEFAULT 'user'
-            )
-        """)
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS keys (
-                key_value TEXT PRIMARY KEY,
-                is_used INTEGER DEFAULT 0
-            )
-        """)
-        test_keys = ["KRYPT-FREE-2026", "KRYPT-VIP-999", "BROS-ACCESS-01"]
-        for k in test_keys:
-            cursor.execute("INSERT OR IGNORE INTO keys (key_value) VALUES (?)", (k,))
-        conn.commit()
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username TEXT UNIQUE,
+                    password TEXT,
+                    sid TEXT UNIQUE,
+                    role TEXT DEFAULT 'user'
+                )
+            """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS keys (
+                    key_value TEXT PRIMARY KEY,
+                    is_used INTEGER DEFAULT 0
+                )
+            """)
+            test_keys = ["KRYPT-FREE-2026", "KRYPT-VIP-999", "BROS-ACCESS-01"]
+            for k in test_keys:
+                cursor.execute("INSERT OR IGNORE INTO keys (key_value) VALUES (?)", (k,))
+            conn.commit()
+    except Exception as e:
+        print(f"Error inicializando DB: {e}")
 
 init_db()
 
@@ -60,6 +64,10 @@ class UserReg(BaseModel):
     key: str
 
 class UserLogin(BaseModel):
+    username: str
+    password: str
+
+class AdminSetup(BaseModel):
     username: str
     password: str
 
@@ -83,7 +91,7 @@ async def get_admin_user(sid: str = Header(None), db: sqlite3.Connection = Depen
 
 @app.get("/")
 def read_root():
-    return {"status": "KRYPT Backend Online", "version": "2.1"}
+    return {"status": "KRYPT Backend Online", "version": "2.1.1"}
 
 @app.post("/auth/register")
 async def register(user: UserReg, db: sqlite3.Connection = Depends(get_db)):
@@ -142,22 +150,24 @@ async def get_payload(sid: str, db: sqlite3.Connection = Depends(get_db)):
 
 # --- RUTAS DE ADMINISTRADOR ---
 
-@app.get("/admin/setup_first_admin")
-async def setup_first_admin(username: str, password: str, db: sqlite3.Connection = Depends(get_db)):
+@app.post("/admin/setup_first_admin")
+async def setup_first_admin(admin_data: AdminSetup, db: sqlite3.Connection = Depends(get_db)):
     """
-    Ruta corregida a GET para crear admin desde el navegador.
-    Bórrala después de usarla.
+    Ruta corregida a POST con modelo de datos para evitar errores de parsing
+    y mejorar estabilidad en Railway.
     """
-    hashed = hash_password(password)
-    sid = secrets.token_urlsafe(16).upper()
     try:
+        hashed = hash_password(admin_data.password)
+        sid = secrets.token_urlsafe(16).upper()
         cursor = db.cursor()
         cursor.execute("INSERT INTO users (username, password, sid, role) VALUES (?, ?, ?, 'admin')", 
-                       (username, hashed, sid))
+                       (admin_data.username, hashed, sid))
         db.commit()
         return {"message": "Admin creado exitosamente", "sid": sid}
     except sqlite3.IntegrityError:
         raise HTTPException(status_code=400, detail="El usuario ya existe")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error interno: {str(e)}")
 
 @app.post("/admin/generate_key")
 async def generate_key(admin=Depends(get_admin_user), db: sqlite3.Connection = Depends(get_db)):
