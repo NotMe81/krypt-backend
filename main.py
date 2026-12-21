@@ -1,14 +1,15 @@
-from fastapi import FastAPI, HTTPException, Depends
+from fastapi import FastAPI, HTTPException, Depends, Header
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import sqlite3
 import uuid
 import hashlib
-from typing import Optional
+import secrets
+from typing import Optional, List
 
 app = FastAPI()
 
-# Permitir que la web de GitHub Pages se comunique con el servidor
+# --- MIDDLEWARE ---
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"], 
@@ -17,37 +18,46 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# --- BASE DE DATOS ---
+# --- CONFIGURACIÓN DB ---
+DB_PATH = "krypt.db"
+
+def get_db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row # Permite acceder a columnas por nombre
+    try:
+        yield conn
+    finally:
+        conn.close()
+
 def init_db():
-    conn = sqlite3.connect("krypt.db")
-    cursor = conn.cursor()
-    # Tabla de usuarios: id, username, password_hash, sid
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT UNIQUE,
-            password TEXT,
-            sid TEXT
-        )
-    """)
-    # Tabla de Keys: key_value, is_used
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS keys (
-            key_value TEXT PRIMARY KEY,
-            is_used INTEGER DEFAULT 0
-        )
-    """)
-    # Keys de prueba para que puedas entrar ahora mismo
-    test_keys = ["KRYPT-FREE-2026", "KRYPT-VIP-999", "BROS-ACCESS-01"]
-    for k in test_keys:
-        cursor.execute("INSERT OR IGNORE INTO keys (key_value) VALUES (?)", (k,))
-    
-    conn.commit()
-    conn.close()
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        # Tabla usuarios: añadido campo 'role'
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT UNIQUE,
+                password TEXT,
+                sid TEXT UNIQUE,
+                role TEXT DEFAULT 'user'
+            )
+        """)
+        # Tabla de Keys
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS keys (
+                key_value TEXT PRIMARY KEY,
+                is_used INTEGER DEFAULT 0
+            )
+        """)
+        # Keys iniciales de prueba
+        test_keys = ["KRYPT-FREE-2026", "KRYPT-VIP-999", "BROS-ACCESS-01"]
+        for k in test_keys:
+            cursor.execute("INSERT OR IGNORE INTO keys (key_value) VALUES (?)", (k,))
+        conn.commit()
 
 init_db()
 
-# --- MODELOS ---
+# --- MODELOS Pydantic ---
 class UserReg(BaseModel):
     username: str
     password: str
@@ -57,76 +67,119 @@ class UserLogin(BaseModel):
     username: str
     password: str
 
-# --- FUNCIONES DE SEGURIDAD ---
+# --- UTILIDADES ---
 def hash_password(password: str):
     return hashlib.sha256(password.encode()).hexdigest()
 
-# --- RUTAS ---
+# Dependencia para verificar si el usuario es ADMIN vía SID
+async def get_admin_user(sid: str = Header(None), db: sqlite3.Connection = Depends(get_db)):
+    if not sid:
+        raise HTTPException(status_code=401, detail="Falta el SID en el header")
+    
+    cursor = db.cursor()
+    cursor.execute("SELECT role FROM users WHERE sid = ?", (sid,))
+    user = cursor.fetchone()
+    
+    if user is None or user['role'] != 'admin':
+        raise HTTPException(status_code=403, detail="Acceso denegado: Se requiere rol Admin")
+    return user
+
+# --- RUTAS PÚBLICAS ---
 
 @app.get("/")
 def read_root():
-    return {"status": "KRYPT Backend Online"}
+    return {"status": "KRYPT Backend Online", "version": "2.0"}
 
 @app.post("/auth/register")
-async def register(user: UserReg):
-    conn = sqlite3.connect("krypt.db")
-    cursor = conn.cursor()
+async def register(user: UserReg, db: sqlite3.Connection = Depends(get_db)):
+    cursor = db.cursor()
     
     # 1. Validar Key
     cursor.execute("SELECT is_used FROM keys WHERE key_value = ?", (user.key,))
     result = cursor.fetchone()
     
     if result is None:
-        conn.close()
         raise HTTPException(status_code=400, detail="Key inválida")
-    if result[0] == 1:
-        conn.close()
+    if result['is_used'] == 1:
         raise HTTPException(status_code=400, detail="Esta key ya ha sido utilizada")
     
     # 2. Crear Usuario
     try:
-        sid = str(uuid.uuid4()).upper()[:12] 
+        sid = secrets.token_urlsafe(16).upper()
         hashed = hash_password(user.password)
-        cursor.execute("INSERT INTO users (username, password, sid) VALUES (?, ?, ?)", 
+        cursor.execute("INSERT INTO users (username, password, sid, role) VALUES (?, ?, ?, 'user')", 
                        (user.username, hashed, sid))
         
         # 3. Marcar Key como usada
         cursor.execute("UPDATE keys SET is_used = 1 WHERE key_value = ?", (user.key,))
-        
-        conn.commit()
+        db.commit()
     except sqlite3.IntegrityError:
-        conn.close()
         raise HTTPException(status_code=400, detail="El usuario ya existe")
-    finally:
-        conn.close()
         
     return {"message": "Usuario registrado", "sid": sid}
 
 @app.post("/auth/login")
-async def login(user: UserLogin):
-    conn = sqlite3.connect("krypt.db")
-    cursor = conn.cursor()
-    
+async def login(user: UserLogin, db: sqlite3.Connection = Depends(get_db)):
+    cursor = db.cursor()
     hashed = hash_password(user.password)
-    cursor.execute("SELECT sid FROM users WHERE username = ? AND password = ?", 
+    cursor.execute("SELECT sid, role FROM users WHERE username = ? AND password = ?", 
                    (user.username, hashed))
     result = cursor.fetchone()
-    conn.close()
     
     if result is None:
         raise HTTPException(status_code=401, detail="Credenciales incorrectas")
         
-    return {"message": "Acceso concedido", "sid": result[0]}
+    return {
+        "message": "Acceso concedido", 
+        "sid": result['sid'], 
+        "role": result['role']
+    }
 
 @app.get("/payload/{sid}")
-async def get_payload(sid: str):
-    conn = sqlite3.connect("krypt.db")
-    cursor = conn.cursor()
+async def get_payload(sid: str, db: sqlite3.Connection = Depends(get_db)):
+    cursor = db.cursor()
     cursor.execute("SELECT username FROM users WHERE sid = ?", (sid,))
     user = cursor.fetchone()
-    conn.close()
     
     if user is None:
         raise HTTPException(status_code=403, detail="SID inválido o expirado")
         
-    return {"payload_url": "https://tu-almacenamiento.com/payload.bin", "status": "authenticated"}
+    # Aquí pondrás la URL real de tu binario cifrado
+    return {
+        "payload_url": "https://tu-almacenamiento.com/payload.bin", 
+        "status": "authenticated",
+        "user": user['username']
+    }
+
+# --- RUTAS DE ADMINISTRADOR (Protegidas por SID en Header) ---
+
+@app.post("/admin/setup_first_admin")
+async def setup_first_admin(username: str, password: str, db: sqlite3.Connection = Depends(get_db)):
+    """
+    RUTA DE EMERGENCIA: Úsala UNA VEZ para crear tu cuenta admin y luego bórrala.
+    """
+    hashed = hash_password(password)
+    sid = secrets.token_urlsafe(16).upper()
+    try:
+        cursor = db.cursor()
+        cursor.execute("INSERT INTO users (username, password, sid, role) VALUES (?, ?, ?, 'admin')", 
+                       (username, hashed, sid))
+        db.commit()
+        return {"message": "Admin creado", "sid": sid}
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=400, detail="El usuario ya existe")
+
+@app.post("/admin/generate_key")
+async def generate_key(admin=Depends(get_admin_user), db: sqlite3.Connection = Depends(get_db)):
+    new_key = f"KRYPT-{secrets.token_hex(8).upper()}"
+    cursor = db.cursor()
+    cursor.execute("INSERT INTO keys (key_value) VALUES (?)", (new_key,))
+    db.commit()
+    return {"key": new_key}
+
+@app.get("/admin/users")
+async def list_users(admin=Depends(get_admin_user), db: sqlite3.Connection = Depends(get_db)):
+    cursor = db.cursor()
+    cursor.execute("SELECT id, username, role, sid FROM users")
+    users = cursor.fetchall()
+    return [dict(user) for user in users]
