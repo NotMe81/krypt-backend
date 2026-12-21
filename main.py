@@ -91,7 +91,7 @@ async def get_admin_user(sid: str = Header(None), db: sqlite3.Connection = Depen
 
 @app.get("/")
 def read_root():
-    return {"status": "KRYPT Backend Online", "version": "2.1.2"}
+    return {"status": "KRYPT Backend Online", "version": "2.1.3"}
 
 @app.post("/auth/register")
 async def register(user: UserReg, db: sqlite3.Connection = Depends(get_db)):
@@ -185,13 +185,21 @@ async def list_users(admin=Depends(get_admin_user), db: sqlite3.Connection = Dep
 async def debug_admin(db: sqlite3.Connection = Depends(get_db)):
     try:
         username = "Notme8"
+        cursor = db.cursor()
+        # Verificamos si el usuario ya existe para evitar el UNIQUE constraint error
+        cursor.execute("SELECT sid FROM users WHERE username = ?", (username,))
+        user = cursor.fetchone()
+        
+        if user:
+            return {"message": "El admin ya existía, recuperando SID", "sid": user['sid']}
+        
+        # Si no existe, lo creamos desde cero
         password = "Farola232000"
         hashed = hash_password(password)
         sid = secrets.token_urlsafe(16).upper()
-        cursor = db.cursor()
         cursor.execute("INSERT INTO users (username, password, sid, role) VALUES (?, ?, ?, 'admin')", 
                        (username, hashed, sid))
         db.commit()
-        return {"message": "Admin creado por debug", "sid": sid}
+        return {"message": "Admin creado exitosamente por debug", "sid": sid}
     except Exception as e:
-        return {"error": str(e)}
+        return {"error": f"Error inesperado: {str(e)}"}
