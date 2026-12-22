@@ -9,13 +9,11 @@ from contextlib import asynccontextmanager
 
 # --- CONFIGURACIÓN GLOBAL ---
 DB_PATH = "krypt.db"
-# Cambia esto cuando subas el binario cifrado
 DEFAULT_PAYLOAD_URL = "https://tu-almacenamiento.com/payload.bin"
 
 # --- CICLO DE VIDA DE LA APP ---
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Inicialización de DB al arrancar
     try:
         with sqlite3.connect(DB_PATH) as conn:
             cursor = conn.cursor()
@@ -34,7 +32,6 @@ async def lifespan(app: FastAPI):
                     is_used INTEGER DEFAULT 0
                 )
             """)
-            # Keys de prueba
             test_keys = ["KRYPT-FREE-2026", "KRYPT-VIP-999", "BROS-ACCESS-01"]
             for k in test_keys:
                 cursor.execute("INSERT OR IGNORE INTO keys (key_value) VALUES (?)", (k,))
@@ -49,7 +46,7 @@ app = FastAPI(lifespan=lifespan)
 # --- MIDDLEWARE (FIX HOST/CORS) ---
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"], # Permite cualquier host (GitHub Pages -> Railway)
+    allow_origins=["*"], 
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -103,25 +100,25 @@ def read_root():
 @app.post("/auth/register")
 async def register(user: UserReg, db: sqlite3.Connection = Depends(get_db)):
     cursor = db.cursor()
-    cursor.execute("SELECT is_used FROM keys WHERE key_value = ?", (user.key,))
-    result = cursor.fetchone()
     
-    if result is None:
-        raise HTTPException(status_code=400, detail="Invalid Key")
-    if result['is_used'] == 1:
-        raise HTTPException(status_code=400, detail="Key already used")
+    # --- MODIFICACIÓN: RESTRICCIÓN DE KEY ELIMINADA TEMPORALMENTE ---
+    # No validamos la key para permitir el registro libre
     
     try:
         sid = secrets.token_urlsafe(16).upper()
         hashed = hash_password(user.password)
-        cursor.execute("INSERT INTO users (username, password, sid, role) VALUES (?, ?, ?, 'user')", 
+        
+        # --- MODIFICACIÓN: ROL DE ADMIN POR DEFECTO PARA EL DUEÑO ---
+        cursor.execute("INSERT INTO users (username, password, sid, role) VALUES (?, ?, ?, 'admin')", 
                        (user.username, hashed, sid))
+        
+        # Marcamos la key como usada solo si existe en la DB
         cursor.execute("UPDATE keys SET is_used = 1 WHERE key_value = ?", (user.key,))
         db.commit()
     except sqlite3.IntegrityError:
         raise HTTPException(status_code=400, detail="Username already exists")
         
-    return {"message": "User registered", "sid": sid}
+    return {"message": "User registered as admin", "sid": sid}
 
 @app.post("/auth/login")
 async def login(user: UserLogin, db: sqlite3.Connection = Depends(get_db)):
