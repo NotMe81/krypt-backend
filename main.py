@@ -1,53 +1,21 @@
 import hashlib
+import os
 import secrets
-import sqlite3
-from contextlib import asynccontextmanager
-from pathlib import Path
-from typing import Generator
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
+from supabase import Client, create_client
 
-# Ruta absoluta: la base de datos siempre está junto a este archivo
-DB_PATH = Path(__file__).resolve().parent / "krypt.db"
+SUPABASE_URL = os.environ["SUPABASE_URL"]
+SUPABASE_SERVICE_KEY = os.environ["SUPABASE_SERVICE_KEY"]
 
+# La service_role key salta RLS, por eso solo debe usarse en el servidor
+supabase: Client = create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
 
-def connect_db() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH, timeout=10)
-    conn.row_factory = sqlite3.Row
-    return conn
-
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    db = connect_db()
-    try:
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT NOT NULL UNIQUE,
-                password_hash TEXT NOT NULL,
-                sid TEXT NOT NULL UNIQUE,
-                role TEXT NOT NULL DEFAULT 'user'
-            )
-        """)
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS invite_keys (
-                key_value TEXT PRIMARY KEY,
-                used INTEGER NOT NULL DEFAULT 0
-            )
-        """)
-        db.commit()
-    finally:
-        db.close()
-    yield
-
-
-app = FastAPI(lifespan=lifespan)
+app = FastAPI()
 
 # Sustituye por el origen exacto de tu frontend publicado (sin barra final).
-# Para pruebas locales puedes añadir "http://localhost:5500" o el puerto que uses.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["https://TU-USUARIO.github.io"],
@@ -55,31 +23,6 @@ app.add_middleware(
     allow_methods=["GET", "POST"],
     allow_headers=["Content-Type", "X-Session-Id"],
 )
-
-
-def get_db() -> Generator[sqlite3.Connection, None, None]:
-    db = connect_db()
-    try:
-        yield db
-    finally:
-        db.close()
-
-
-def get_current_admin(
-    x_session_id: str | None = Header(default=None),
-    db: sqlite3.Connection = Depends(get_db),
-) -> sqlite3.Row:
-    if not x_session_id:
-        raise HTTPException(status_code=401, detail="Not authenticated")
-    row = db.execute(
-        "SELECT username, role FROM users WHERE sid = ?",
-        (x_session_id,),
-    ).fetchone()
-    if row is None:
-        raise HTTPException(status_code=401, detail="Not authenticated")
-    if row["role"] != "admin":
-        raise HTTPException(status_code=403, detail="Admin only")
-    return row
 
 
 class RegisterRequest(BaseModel):
@@ -115,82 +58,103 @@ def verify_password(password: str, stored: str) -> bool:
         return False
 
 
+def get_current_admin(x_session_id: str | None = Header(default=None)) -> dict:
+    if not x_session_id:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+
+    res = (
+        supabase.table("users")
+        .select("username, role")
+        .eq("sid", x_session_id)
+        .limit(1)
+        .execute()
+    )
+    if not res.data:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+
+    user = res.data[0]
+    if user["role"] != "admin":
+        raise HTTPException(status_code=403, detail="Admin only")
+    return user
+
+
 @app.get("/")
 def health_check():
     return {"status": "ok"}
 
 
 @app.post("/auth/register", status_code=201)
-def register(data: RegisterRequest, db: sqlite3.Connection = Depends(get_db)):
-    sid = secrets.token_urlsafe(32)
-    password_hash = hash_password(data.password)
-
-    try:
-        db.execute("BEGIN IMMEDIATE")
-
-        key = db.execute(
-            "SELECT used FROM invite_keys WHERE key_value = ?",
-            (data.key,),
-        ).fetchone()
-
-        if key is None or key["used"]:
-            db.rollback()
-            raise HTTPException(status_code=400, detail="Invalid or used invitation key")
-
-        db.execute(
-            "INSERT INTO users (username, password_hash, sid, role) VALUES (?, ?, ?, 'user')",
-            (data.username, password_hash, sid),
-        )
-        db.execute(
-            "UPDATE invite_keys SET used = 1 WHERE key_value = ? AND used = 0",
-            (data.key,),
-        )
-        db.commit()
-
-    except sqlite3.IntegrityError:
-        db.rollback()
+def register(data: RegisterRequest):
+    # 1. Comprobar que el usuario no existe
+    existing = (
+        supabase.table("users")
+        .select("id")
+        .eq("username", data.username)
+        .limit(1)
+        .execute()
+    )
+    if existing.data:
         raise HTTPException(status_code=409, detail="Username already exists")
-    except HTTPException:
-        raise
-    except sqlite3.Error:
-        db.rollback()
-        raise HTTPException(status_code=500, detail="Database error")
+
+    # 2. Marcar la key como usada solo si existe y no se había usado.
+    #    El filtro used=false hace que dos peticiones simultáneas no puedan usar la misma key.
+    claimed = (
+        supabase.table("invite_keys")
+        .update({"used": True})
+        .eq("key_value", data.key)
+        .eq("used", False)
+        .execute()
+    )
+    if not claimed.data:
+        raise HTTPException(status_code=400, detail="Invalid or used invitation key")
+
+    # 3. Crear el usuario. Si falla, devolvemos la key para que no se pierda.
+    sid = secrets.token_urlsafe(32)
+    try:
+        supabase.table("users").insert({
+            "username": data.username,
+            "password_hash": hash_password(data.password),
+            "sid": sid,
+            "role": "user",
+        }).execute()
+    except Exception:
+        supabase.table("invite_keys").update({"used": False}).eq("key_value", data.key).execute()
+        raise HTTPException(status_code=500, detail="Could not create user")
 
     return {"message": "Registered", "sid": sid, "role": "user"}
 
 
 @app.post("/auth/login")
-def login(data: LoginRequest, db: sqlite3.Connection = Depends(get_db)):
-    row = db.execute(
-        "SELECT password_hash, role FROM users WHERE username = ?",
-        (data.username,),
-    ).fetchone()
-
-    if row is None or not verify_password(data.password, row["password_hash"]):
+def login(data: LoginRequest):
+    res = (
+        supabase.table("users")
+        .select("password_hash, role")
+        .eq("username", data.username)
+        .limit(1)
+        .execute()
+    )
+    if not res.data or not verify_password(data.password, res.data[0]["password_hash"]):
         raise HTTPException(status_code=401, detail="Invalid credentials")
 
+    user = res.data[0]
     sid = secrets.token_urlsafe(32)
-    db.execute("UPDATE users SET sid = ? WHERE username = ?", (sid, data.username))
-    db.commit()
+    supabase.table("users").update({"sid": sid}).eq("username", data.username).execute()
 
     return {
         "message": "Access granted",
         "sid": sid,
         "username": data.username,
-        "role": row["role"],
+        "role": user["role"],
     }
 
 
 @app.post("/admin/keys", status_code=201)
 def create_keys(
     count: int = Query(default=1, ge=1, le=50),
-    admin: sqlite3.Row = Depends(get_current_admin),
-    db: sqlite3.Connection = Depends(get_db),
+    admin: dict = Depends(get_current_admin),
 ):
     keys = [secrets.token_urlsafe(16) for _ in range(count)]
-    db.executemany(
-        "INSERT INTO invite_keys (key_value, used) VALUES (?, 0)",
-        [(k,) for k in keys],
-    )
-    db.commit()
+    supabase.table("invite_keys").insert(
+        [{"key_value": k, "used": False} for k in keys]
+    ).execute()
     return {"created_by": admin["username"], "keys": keys}
