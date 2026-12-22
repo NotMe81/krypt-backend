@@ -7,6 +7,15 @@ Variables de entorno:
   ADMIN_PASSWORD  su contraseña inicial, 10+ caracteres
   ADMIN_USER      su usuario para entrar (por defecto admin)
   DISCORD_URL     invitación de Discord para los botones de la entrada y de Suscripción
+
+  Verificación por correo (opcional). Si pones estas 4, al registrarse se envía un correo
+  con un enlace y la cuenta no entra hasta confirmarlo. Si no las pones, el registro va directo.
+  SMTP_HOST       p.ej. smtp.gmail.com (Gmail) o smtp-relay.brevo.com (Brevo)
+  SMTP_USER       el usuario del servicio de correo
+  SMTP_PASSWORD   su contraseña o clave de aplicación
+  MAIL_FROM       el remitente, p.ej. KRYTP <tucorreo@gmail.com>
+  SMTP_PORT       por defecto 587
+  PUBLIC_URL      opcional; la dirección de tu web, para el enlace del correo
   DATABASE_URL    obligatoria. Supabase > Connect > Session pooler, con la contraseña de la base de datos.
                   Las tablas se crean solas en el esquema "krytp", aparte de lo que ya haya
   TRUST_PROXY     1 si hay un proxy delante (Render, Railway, nginx...)
@@ -23,6 +32,7 @@ import json
 import os
 import re
 import secrets
+import smtplib
 import struct
 import sys
 import time
@@ -32,6 +42,7 @@ from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from email.message import EmailMessage
 from flask import Flask, abort, g, jsonify, redirect, request, send_from_directory
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
@@ -40,7 +51,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 # ---------- ajustes ----------
 
-PLANS = {"1m": ("1 mes", 30), "3m": ("3 meses", 90), "perm": ("Permanente", None)}   # los 3 botones
+PLANS = {"1m": ("1 mes", 30), "3m": ("3 meses", 90), "6m": ("6 meses", 180), "perm": ("Permanente", None)}   # los 3 botones
 LEASE_SECONDS = 0                 # segundos que el programa se abre sin conexión; 0 = siempre necesita internet
 SESSION_SECONDS = 7 * 86400
 USERNAME = re.compile(r"[A-Za-z0-9_-]{3,20}")
@@ -53,6 +64,7 @@ if len(SECRET) < 32:
     sys.exit("Falta SECRET_KEY (32+ caracteres). Genera una:\n"
              '  python -c "import secrets; print(secrets.token_hex(32))"')
 
+APP_NAME = os.environ.get("APP_NAME", "KRYTP")
 KEY_SECRET = hmac.digest(SECRET, b"krytp/keys", "sha256")
 SIGNING_KEY = Ed25519PrivateKey.from_private_bytes(hmac.digest(SECRET, b"krytp/sign", "sha256"))
 DUMMY_HASH = generate_password_hash(secrets.token_hex(16))   # iguala el tiempo si el usuario no existe
@@ -82,7 +94,9 @@ CREATE INDEX IF NOT EXISTS sessions_user ON krytp.sessions(user_id);
 -- Cambiar el SID nunca toca la tabla keys: el usuario conserva su key.
 ALTER TABLE krytp.users ADD COLUMN IF NOT EXISTS sid text, ADD COLUMN IF NOT EXISTS sid_alert bigint,
                         ADD COLUMN IF NOT EXISTS news_seen bigint NOT NULL DEFAULT 0,
-                        ADD COLUMN IF NOT EXISTS avatar text;      -- JPEG de 160 px en base64
+                        ADD COLUMN IF NOT EXISTS avatar text,      -- JPEG de 160 px en base64
+                        ADD COLUMN IF NOT EXISTS email_verified int NOT NULL DEFAULT 1,
+                        ADD COLUMN IF NOT EXISTS verify_sent_at bigint;
 CREATE UNIQUE INDEX IF NOT EXISTS users_name ON krytp.users (lower(name));      -- se entra con el usuario
 CREATE TABLE IF NOT EXISTS krytp.fails (who text PRIMARY KEY, count int NOT NULL, until bigint NOT NULL);
 CREATE TABLE IF NOT EXISTS krytp.log (
@@ -115,6 +129,9 @@ ALTER TABLE krytp.log ENABLE ROW LEVEL SECURITY;
 """
 
 pool: ConnectionPool              # lo abre setup()
+
+import logging
+log = logging.getLogger("krytp")
 
 app = Flask(__name__, static_folder=None)
 app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
@@ -167,6 +184,77 @@ def new_key(db, product_id: int, plan: str, user_id: int | None = None) -> str:
 
 def audit(db, text: str) -> None:
     db.execute("INSERT INTO krytp.log (at, ip, text) VALUES (%s, %s, %s)", (now(), request.remote_addr, text))
+
+
+# ---------- correo y verificación ----------
+
+def email_enabled() -> bool:
+    return all(os.environ.get(k) for k in ("SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD"))
+
+
+def send_mail(to: str, subject: str, body: str) -> None:
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = os.environ.get("MAIL_FROM") or os.environ["SMTP_USER"]
+    msg["To"] = to
+    msg.set_content(body)
+    port = int(os.environ.get("SMTP_PORT", "587"))
+    host = os.environ["SMTP_HOST"]
+    if port == 465:
+        with smtplib.SMTP_SSL(host, port, timeout=15) as smtp:
+            smtp.login(os.environ["SMTP_USER"], os.environ["SMTP_PASSWORD"])
+            smtp.send_message(msg)
+    else:
+        with smtplib.SMTP(host, port, timeout=15) as smtp:
+            smtp.starttls()
+            smtp.login(os.environ["SMTP_USER"], os.environ["SMTP_PASSWORD"])
+            smtp.send_message(msg)
+
+
+def public_base() -> str:
+    env = os.environ.get("PUBLIC_URL")
+    if env:
+        return env.rstrip("/")
+    host = request.host
+    scheme = "http" if host.split(":")[0] in ("localhost", "127.0.0.1") else "https"
+    return f"{scheme}://{host}"
+
+
+def sign_token(payload: str, kind: str) -> str:
+    msg = f"{kind}:{payload}:{now()}".encode()
+    sig = hmac.new(SECRET, msg, "sha256").hexdigest()[:32]
+    return b64url(msg) + "." + sig
+
+
+def load_token(token: str, kind: str, max_age: int) -> str | None:
+    try:
+        body, sig = token.split(".", 1)
+        msg = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))
+    except Exception:
+        return None
+    good = hmac.new(SECRET, msg, "sha256").hexdigest()[:32]
+    if not hmac.compare_digest(good, sig):
+        return None
+    parts = msg.decode("utf-8", "replace").split(":")
+    if len(parts) != 3 or parts[0] != kind or not parts[2].isdecimal():
+        return None
+    return parts[1] if now() - int(parts[2]) <= max_age else None
+
+
+def send_verification(user_id: int, email: str) -> bool:
+    link = f"{public_base()}/verificar/{sign_token(str(user_id), 'verify')}"
+    try:
+        send_mail(email, "Confirma tu correo en " + APP_NAME,
+                  f"Gracias por registrarte en {APP_NAME}.\n\n"
+                  f"Confirma tu correo abriendo este enlace (caduca en 24 horas):\n\n{link}\n\n"
+                  "Si no has sido tú, ignora este mensaje.\n")
+        with database() as db:
+            db.execute("UPDATE krytp.users SET verify_sent_at = %s WHERE id = %s", (now(), user_id))
+        return True
+    except Exception:
+        log.exception("envío de verificación a %s", email)
+        return False
+
 
 
 def field(name: str, limit: int = 200) -> str:
@@ -424,14 +512,18 @@ def register():
         row = db.execute(FREE_KEY, (sha(key),)).fetchone() if key else None
         if not row:
             raise Bad("Esa key no existe o ya se ha usado.")
-        user = db.execute("""INSERT INTO krytp.users (name, email, password, sid, created_at)
-                             VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING id""",
-                          (name, email, generate_password_hash(password), sid, now())).fetchone()
+        verified = 0 if email_enabled() else 1       # con correo configurado, hay que confirmar
+        user = db.execute("""INSERT INTO krytp.users (name, email, password, sid, email_verified, created_at)
+                             VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING id""",
+                          (name, email, generate_password_hash(password), sid, verified, now())).fetchone()
         if not user:
             raise Bad("Ese usuario o email ya tiene cuenta.")
         db.execute("UPDATE krytp.keys SET used_by = %s, used_at = %s WHERE id = %s", (user["id"], now(), row["id"]))
         grant(db, user["id"], row["product_id"], row["plan"], add=False)
         audit(db, f"{name} ({email}) crea su cuenta con una key de {row['product']}, {PLANS[row['plan']][0]}")
+    if not verified:                                 # fuera de la transacción: un fallo de correo no deshace la cuenta
+        send_verification(user["id"], email)
+        return jsonify(verify=True, email=email)
     return start_session(user["id"])
 
 
@@ -446,6 +538,8 @@ def login():
     if not user or not ok:
         add_fail(who)
         raise Bad("Usuario o contraseña incorrectos.")
+    if not user["email_verified"]:
+        raise Bad("Confirma tu correo antes de entrar. Mira tu bandeja y el spam.", need_verify=True)
     if user["totp"]:
         code = field("code", 10)
         if not code:
@@ -464,6 +558,39 @@ def login():
         clear_fails(who2)
     clear_fails(who)
     return start_session(user["id"])
+
+
+@app.get("/verificar/<token>")
+def verify_email(token):
+    user_id = load_token(token, "verify", 24 * 3600)
+    ok = False
+    if user_id:
+        with database() as db:
+            ok = bool(db.execute("UPDATE krytp.users SET email_verified = 1, verify_sent_at = NULL "
+                                 "WHERE id = %s RETURNING id", (int(user_id),)).fetchone())
+    title = "Correo confirmado" if ok else "Enlace no válido"
+    text = ("Ya puedes entrar en tu cuenta." if ok
+            else "El enlace ha caducado o no es correcto. Pide otro desde la página de acceso.")
+    page = ("<!doctype html><html lang=\"es\"><head><meta charset=\"utf-8\">"
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+            f"<title>{title}</title><link rel=\"stylesheet\" href=\"/style.css\"></head>"
+            "<body class=\"public\"><main class=\"hero\" style=\"text-align:center;align-items:center\">"
+            f"<h1>{title}</h1><p class=\"lead\">{text}</p>"
+            "<a class=\"button\" href=\"/\">Ir al portal</a></main></body></html>")
+    return page, (200 if ok else 400)
+
+
+@app.post("/api/resend-verification")
+def resend_verification():
+    name = field("name", 254).strip().lower()
+    email = field("email", 254).strip().lower()
+    with database() as db:
+        user = db.execute("""SELECT id, email, verify_sent_at FROM krytp.users
+                             WHERE email_verified = 0 AND (email = %s OR lower(name) = %s)""",
+                          (email, name)).fetchone()
+    if user and (not user["verify_sent_at"] or now() - user["verify_sent_at"] > 120):
+        send_verification(user["id"], user["email"])
+    return jsonify(ok=True)
 
 
 @app.post("/api/logout")
@@ -676,7 +803,7 @@ def admin_user(user_id):
                           (user_id,)).fetchone() or {}
     return jsonify(name=u["name"], email=u["email"], sid=u["sid"], licenses=[license_view(x) for x in licenses],
                    created_at=u["created_at"], last_seen=u["last_seen"], app_version=u["app_version"],
-                   totp=bool(u["totp"]), ip=last.get("ip"), agent=last.get("agent"),
+                   totp=bool(u["totp"]), verified=bool(u["email_verified"]), ip=last.get("ip"), agent=last.get("agent"),
                    keys=[{"key": make_key(bytes(k["salt"])), "plan": PLANS.get(k["plan"], (k["plan"],))[0],
                           "used_at": k["used_at"], "product": k["product"]} for k in keys])
 
@@ -741,6 +868,16 @@ def admin_reset_sid(user_id):
         user = get_target(db, user_id)
         db.execute("UPDATE krytp.users SET sid = NULL, sid_alert = NULL WHERE id = %s", (user_id,))
         audit(db, f"resetea el SID de {user['email']}")
+    return jsonify(ok=True)
+
+
+@app.post("/api/admin/users/<int:user_id>/verify")
+@need_admin
+def admin_verify(user_id):
+    with database() as db:
+        user = get_target(db, user_id)
+        db.execute("UPDATE krytp.users SET email_verified = 1, verify_sent_at = NULL WHERE id = %s", (user_id,))
+        audit(db, f"verifica a mano el correo de {user['email']}")
     return jsonify(ok=True)
 
 
@@ -1004,6 +1141,4 @@ def setup() -> None:
 if __name__ == "__main__" and sys.argv[1:] == ["pubkey"]:
     print(SIGNING_KEY.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex())
 else:
-    setup()
-    if __name__ == "__main__":
-        app.run("127.0.0.1", int(os.environ.get("PORT", "8000")))
+    setup()... (Tiempo restante: 1 KB)
