@@ -1,204 +1,153 @@
-from fastapi import FastAPI, HTTPException, Depends, Header
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-import sqlite3
-import secrets
 import hashlib
-from typing import Optional, List
+import secrets
+import sqlite3
 from contextlib import asynccontextmanager
+from typing import Generator
 
-# --- CONFIGURACIÓN GLOBAL ---
+from fastapi import Depends, FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+
 DB_PATH = "krypt.db"
-DEFAULT_PAYLOAD_URL = "https://tu-almacenamiento.com/payload.bin"
 
-# --- CICLO DE VIDA DE LA APP ---
+
+def connect_db() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, timeout=10)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    try:
-        with sqlite3.connect(DB_PATH) as conn:
-            cursor = conn.cursor()
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS users (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    username TEXT UNIQUE,
-                    password TEXT,
-                    sid TEXT UNIQUE,
-                    role TEXT DEFAULT 'user'
-                )
-            """)
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS keys (
-                    key_value TEXT PRIMARY KEY,
-                    is_used INTEGER DEFAULT 0
-                )
-            """)
-            test_keys = ["KRYPT-FREE-2026", "KRYPT-VIP-999", "BROS-ACCESS-01"]
-            for k in test_keys:
-                cursor.execute("INSERT OR IGNORE INTO keys (key_value) VALUES (?)", (k,))
-            conn.commit()
-        print("Database initialized successfully.")
-    except Exception as e:
-        print(f"CRITICAL ERROR initializing DB: {e}")
+    with connect_db() as db:
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                sid TEXT NOT NULL UNIQUE,
+                role TEXT NOT NULL DEFAULT 'user'
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS invite_keys (
+                key_value TEXT PRIMARY KEY,
+                used INTEGER NOT NULL DEFAULT 0
+            )
+        """)
+        db.commit()
     yield
+
 
 app = FastAPI(lifespan=lifespan)
 
-# --- MIDDLEWARE (FIX HOST/CORS) ---
+# Sustituye por el origen exacto de tu frontend publicado.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"], 
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=["https://TU-USUARIO.github.io"],
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
 )
 
-# --- DEPENDENCIAS DB ---
-def get_db():
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-    conn.row_factory = sqlite3.Row 
+
+def get_db() -> Generator[sqlite3.Connection, None, None]:
+    db = connect_db()
     try:
-        yield conn
+        yield db
     finally:
-        conn.close()
+        db.close()
 
-# --- MODELOS ---
-class UserReg(BaseModel):
-    username: str
-    password: str
-    key: str
 
-class UserLogin(BaseModel):
-    username: str
-    password: str
+class RegisterRequest(BaseModel):
+    username: str = Field(min_length=3, max_length=32)
+    password: str = Field(min_length=12, max_length=256)
+    key: str = Field(min_length=1, max_length=128)
 
-class AdminSetup(BaseModel):
-    username: str
-    password: str
 
-# --- UTILIDADES ---
-def hash_password(password: str):
-    return hashlib.sha256(password.encode()).hexdigest()
+class LoginRequest(BaseModel):
+    username: str = Field(min_length=3, max_length=32)
+    password: str = Field(min_length=1, max_length=256)
 
-async def get_admin_user(sid: str = Header(None), db: sqlite3.Connection = Depends(get_db)):
-    if not sid:
-        raise HTTPException(status_code=401, detail="SID header missing")
-    
-    cursor = db.cursor()
-    cursor.execute("SELECT role FROM users WHERE sid = ?", (sid,))
-    user = cursor.fetchone()
-    
-    if user is None or user['role'] != 'admin':
-        raise HTTPException(status_code=403, detail="Forbidden: Admin role required")
-    return user
 
-# --- RUTAS PÚBLICAS ---
+def hash_password(password: str, salt: bytes | None = None) -> str:
+    salt = salt or secrets.token_bytes(16)
+    digest = hashlib.scrypt(
+        password.encode("utf-8"),
+        salt=salt,
+        n=2**14,
+        r=8,
+        p=1,
+        dklen=32,
+    )
+    return f"{salt.hex()}:{digest.hex()}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    try:
+        salt_hex, expected_hex = stored.split(":", 1)
+        actual = hash_password(password, bytes.fromhex(salt_hex)).split(":", 1)[1]
+        return secrets.compare_digest(actual, expected_hex)
+    except (ValueError, TypeError):
+        return False
+
 
 @app.get("/")
-def read_root():
-    return {"status": "KRYPT Backend Online", "version": "2.2.0", "host": "Operational"}
+def health_check():
+    return {"status": "ok"}
 
-@app.post("/auth/register")
-async def register(user: UserReg, db: sqlite3.Connection = Depends(get_db)):
-    cursor = db.cursor()
-    
-    # --- MODIFICACIÓN: RESTRICCIÓN DE KEY ELIMINADA TEMPORALMENTE ---
-    # No validamos la key para permitir el registro libre
-    
+
+@app.post("/auth/register", status_code=201)
+def register(data: RegisterRequest, db: sqlite3.Connection = Depends(get_db)):
+    sid = secrets.token_urlsafe(32)
+    password_hash = hash_password(data.password)
+
     try:
-        sid = secrets.token_urlsafe(16).upper()
-        hashed = hash_password(user.password)
-        
-        # --- MODIFICACIÓN: ROL DE ADMIN POR DEFECTO PARA EL DUEÑO ---
-        cursor.execute("INSERT INTO users (username, password, sid, role) VALUES (?, ?, ?, 'admin')", 
-                       (user.username, hashed, sid))
-        
-        # Marcamos la key como usada solo si existe en la DB
-        cursor.execute("UPDATE keys SET is_used = 1 WHERE key_value = ?", (user.key,))
+        db.execute("BEGIN IMMEDIATE")
+
+        key = db.execute(
+            "SELECT used FROM invite_keys WHERE key_value = ?",
+            (data.key,),
+        ).fetchone()
+
+        if key is None or key["used"]:
+            db.rollback()
+            raise HTTPException(status_code=400, detail="Invalid or used invitation key")
+
+        db.execute(
+            "INSERT INTO users (username, password_hash, sid, role) VALUES (?, ?, ?, 'user')",
+            (data.username, password_hash, sid),
+        )
+        db.execute(
+            "UPDATE invite_keys SET used = 1 WHERE key_value = ? AND used = 0",
+            (data.key,),
+        )
         db.commit()
+
     except sqlite3.IntegrityError:
-        raise HTTPException(status_code=400, detail="Username already exists")
-        
-    return {"message": "User registered as admin", "sid": sid}
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Username already exists")
+    except HTTPException:
+        raise
+    except sqlite3.Error:
+        db.rollback()
+        raise HTTPException(status_code=500, detail="Database error")
+
+    return {"message": "Registered", "sid": sid}
+
 
 @app.post("/auth/login")
-async def login(user: UserLogin, db: sqlite3.Connection = Depends(get_db)):
-    cursor = db.cursor()
-    hashed = hash_password(user.password)
-    cursor.execute("SELECT sid, role FROM users WHERE username = ? AND password = ?", 
-                   (user.username, hashed))
-    result = cursor.fetchone()
-    
-    if result is None:
+def login(data: LoginRequest, db: sqlite3.Connection = Depends(get_db)):
+    row = db.execute(
+        "SELECT password_hash FROM users WHERE username = ?",
+        (data.username,),
+    ).fetchone()
+
+    if row is None or not verify_password(data.password, row["password_hash"]):
         raise HTTPException(status_code=401, detail="Invalid credentials")
-        
-    return {
-        "message": "Access granted", 
-        "sid": result['sid'], 
-        "role": result['role']
-    }
 
-@app.get("/payload/{sid}")
-async def get_payload(sid: str, db: sqlite3.Connection = Depends(get_db)):
-    cursor = db.cursor()
-    cursor.execute("SELECT username FROM users WHERE sid = ?", (sid,))
-    user = cursor.fetchone()
-    
-    if user is None:
-        raise HTTPException(status_code=403, detail="Invalid or expired SID")
-        
-    return {
-        "payload_url": DEFAULT_PAYLOAD_URL, 
-        "status": "authenticated",
-        "user": user['username']
-    }
-
-# --- RUTAS DE ADMINISTRADOR ---
-
-@app.post("/admin/setup_first_admin")
-async def setup_first_admin(admin_data: AdminSetup, db: sqlite3.Connection = Depends(get_db)):
-    try:
-        hashed = hash_password(admin_data.password)
-        sid = secrets.token_urlsafe(16).upper()
-        cursor = db.cursor()
-        cursor.execute("INSERT INTO users (username, password, sid, role) VALUES (?, ?, ?, 'admin')", 
-                       (admin_data.username, hashed, sid))
-        db.commit()
-        return {"message": "Admin created successfully", "sid": sid}
-    except sqlite3.IntegrityError:
-        raise HTTPException(status_code=400, detail="User already exists")
-
-@app.post("/admin/generate_key")
-async def generate_key(admin=Depends(get_admin_user), db: sqlite3.Connection = Depends(get_db)):
-    new_key = f"KRYPT-{secrets.token_hex(8).upper()}"
-    cursor = db.cursor()
-    cursor.execute("INSERT INTO keys (key_value) VALUES (?)", (new_key,))
+    sid = secrets.token_urlsafe(32)
+    db.execute("UPDATE users SET sid = ? WHERE username = ?", (sid, data.username))
     db.commit()
-    return {"key": new_key}
 
-@app.get("/admin/users")
-async def list_users(admin=Depends(get_admin_user), db: sqlite3.Connection = Depends(get_db)):
-    cursor = db.cursor()
-    cursor.execute("SELECT id, username, role, sid FROM users")
-    users = cursor.fetchall()
-    return [dict(user) for user in users]
-
-@app.get("/debug/create_admin_now")
-async def debug_admin(db: sqlite3.Connection = Depends(get_db)):
-    try:
-        username = "Notme8"
-        cursor = db.cursor()
-        cursor.execute("SELECT sid FROM users WHERE username = ?", (username,))
-        user = cursor.fetchone()
-        
-        if user:
-            return {"message": "Admin already existed", "sid": user['sid']}
-        
-        password = "Farola232000"
-        hashed = hash_password(password)
-        sid = secrets.token_urlsafe(16).upper()
-        cursor.execute("INSERT INTO users (username, password, sid, role) VALUES (?, ?, ?, 'admin')", 
-                       (username, hashed, sid))
-        db.commit()
-        return {"message": "Debug admin created", "sid": sid}
-    except Exception as e:
-        return {"error": f"Internal error: {str(e)}"}
+    return {"message": "Access granted", "sid": sid}
