@@ -2,13 +2,15 @@ import hashlib
 import secrets
 import sqlite3
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Generator
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-DB_PATH = "krypt.db"
+# Ruta absoluta: la base de datos siempre está junto a este archivo
+DB_PATH = Path(__file__).resolve().parent / "krypt.db"
 
 
 def connect_db() -> sqlite3.Connection:
@@ -19,7 +21,8 @@ def connect_db() -> sqlite3.Connection:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    with connect_db() as db:
+    db = connect_db()
+    try:
         db.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -36,18 +39,21 @@ async def lifespan(app: FastAPI):
             )
         """)
         db.commit()
+    finally:
+        db.close()
     yield
 
 
 app = FastAPI(lifespan=lifespan)
 
-# Sustituye por el origen exacto de tu frontend publicado.
+# Sustituye por el origen exacto de tu frontend publicado (sin barra final).
+# Para pruebas locales puedes añadir "http://localhost:5500" o el puerto que uses.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["https://TU-USUARIO.github.io"],
     allow_credentials=False,
     allow_methods=["GET", "POST"],
-    allow_headers=["Content-Type"],
+    allow_headers=["Content-Type", "X-Session-Id"],
 )
 
 
@@ -57,6 +63,23 @@ def get_db() -> Generator[sqlite3.Connection, None, None]:
         yield db
     finally:
         db.close()
+
+
+def get_current_admin(
+    x_session_id: str | None = Header(default=None),
+    db: sqlite3.Connection = Depends(get_db),
+) -> sqlite3.Row:
+    if not x_session_id:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    row = db.execute(
+        "SELECT username, role FROM users WHERE sid = ?",
+        (x_session_id,),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    if row["role"] != "admin":
+        raise HTTPException(status_code=403, detail="Admin only")
+    return row
 
 
 class RegisterRequest(BaseModel):
@@ -133,13 +156,13 @@ def register(data: RegisterRequest, db: sqlite3.Connection = Depends(get_db)):
         db.rollback()
         raise HTTPException(status_code=500, detail="Database error")
 
-    return {"message": "Registered", "sid": sid}
+    return {"message": "Registered", "sid": sid, "role": "user"}
 
 
 @app.post("/auth/login")
 def login(data: LoginRequest, db: sqlite3.Connection = Depends(get_db)):
     row = db.execute(
-        "SELECT password_hash FROM users WHERE username = ?",
+        "SELECT password_hash, role FROM users WHERE username = ?",
         (data.username,),
     ).fetchone()
 
@@ -150,4 +173,24 @@ def login(data: LoginRequest, db: sqlite3.Connection = Depends(get_db)):
     db.execute("UPDATE users SET sid = ? WHERE username = ?", (sid, data.username))
     db.commit()
 
-    return {"message": "Access granted", "sid": sid}
+    return {
+        "message": "Access granted",
+        "sid": sid,
+        "username": data.username,
+        "role": row["role"],
+    }
+
+
+@app.post("/admin/keys", status_code=201)
+def create_keys(
+    count: int = Query(default=1, ge=1, le=50),
+    admin: sqlite3.Row = Depends(get_current_admin),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    keys = [secrets.token_urlsafe(16) for _ in range(count)]
+    db.executemany(
+        "INSERT INTO invite_keys (key_value, used) VALUES (?, 0)",
+        [(k,) for k in keys],
+    )
+    db.commit()
+    return {"created_by": admin["username"], "keys": keys}
